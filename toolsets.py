@@ -286,6 +286,17 @@ TOOLSETS = {
         "includes": [],
     },
 
+    "repo-review-git": {
+        "description": (
+            "Read-only git inspection (status/log/diff/show/branch_list/"
+            "ls_files/blame) via a strict argv allowlist with shell=False. "
+            "Pairs with repo-review-readonly so reviewer profiles can "
+            "independently inspect code without raw terminal access."
+        ),
+        "tools": ["git_read"],
+        "includes": [],
+    },
+
     "discord": {
         "description": "Discord read and participate tools (fetch messages, search members, create threads)",
         "tools": ["discord"],
