@@ -1884,6 +1884,252 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
+# Profile toolset forwarding (cycle1 reviewer remediation)
+#
+# `_default_spawn` must forward the assignee profile's `toolsets:` from
+# config.yaml as `--toolsets <csv>` on the child `hermes chat` invocation.
+# Without this, the child boots with AIAgent(enabled_toolsets=None) and
+# `_compute_tool_definitions` treats None as "enable EVERY toolset",
+# silently widening the reviewer's surface to the full chat tool set.
+# ---------------------------------------------------------------------------
+
+
+class TestProfileToolsetForwarding:
+    """Dispatcher must pass the assignee profile's `toolsets:` to the
+    spawned worker via `--toolsets <csv>`."""
+
+    def _set_home(self, monkeypatch, tmp_path, hermes_home):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+
+    def _setup_profile(self, default_home, profile_name, config_body):
+        """Create a profile dir; optionally write config.yaml."""
+        profile_dir = default_home / "profiles" / profile_name
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        if config_body is not None:
+            (profile_dir / "config.yaml").write_text(config_body)
+        return profile_dir
+
+    def _capture_spawn(self, monkeypatch):
+        captured = {}
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env", {})
+                self.pid = 4242
+
+        monkeypatch.setattr("subprocess.Popen", _FakePopen)
+        return captured
+
+    def _make_task(self, task_id, assignee, tmp_path):
+        return kb.Task(
+            id=task_id,
+            title="x",
+            body=None,
+            assignee=assignee,
+            status="ready",
+            priority=0,
+            created_by=None,
+            created_at=0,
+            started_at=None,
+            completed_at=None,
+            workspace_kind="dir",
+            workspace_path=str(tmp_path / "ws"),
+            claim_lock=None,
+            claim_expires=None,
+            tenant=None,
+            branch_name=None,
+        )
+
+    def test_reviewer_profile_toolsets_forwarded_as_csv(
+        self, tmp_path, monkeypatch
+    ):
+        """Reviewer profile pinned at
+        [repo-review-readonly, kanban-reviewer, repo-review-git] must
+        produce `--toolsets repo-review-readonly,kanban-reviewer,repo-review-git`
+        in the spawn command."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        self._setup_profile(
+            default_home,
+            "reviewer",
+            "toolsets:\n"
+            "- repo-review-readonly\n"
+            "- kanban-reviewer\n"
+            "- repo-review-git\n",
+        )
+        captured = self._capture_spawn(monkeypatch)
+
+        kb._default_spawn(
+            self._make_task("t_rev_toolsets", "reviewer", tmp_path),
+            str(tmp_path / "ws"),
+        )
+
+        cmd = captured["cmd"]
+        assert "--toolsets" in cmd, f"--toolsets missing from cmd: {cmd}"
+        idx = cmd.index("--toolsets")
+        assert cmd[idx + 1] == (
+            "repo-review-readonly,kanban-reviewer,repo-review-git"
+        )
+
+    def test_missing_config_yaml_omits_flag(self, tmp_path, monkeypatch):
+        """Profile dir exists but no config.yaml -> no --toolsets flag
+        (legacy "all tools" behaviour preserved)."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        self._setup_profile(default_home, "coder", None)
+        captured = self._capture_spawn(monkeypatch)
+
+        kb._default_spawn(
+            self._make_task("t_no_cfg", "coder", tmp_path),
+            str(tmp_path / "ws"),
+        )
+
+        assert "--toolsets" not in captured["cmd"]
+
+    def test_empty_toolsets_list_omits_flag(self, tmp_path, monkeypatch):
+        """`toolsets: []` -> no flag (empty csv would be malformed)."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        self._setup_profile(default_home, "coder", "toolsets: []\n")
+        captured = self._capture_spawn(monkeypatch)
+
+        kb._default_spawn(
+            self._make_task("t_empty", "coder", tmp_path),
+            str(tmp_path / "ws"),
+        )
+
+        assert "--toolsets" not in captured["cmd"]
+
+    def test_missing_toolsets_key_omits_flag(self, tmp_path, monkeypatch):
+        """config.yaml present but no `toolsets:` key -> no flag."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        self._setup_profile(
+            default_home, "coder", "agent:\n  max_turns: 90\n"
+        )
+        captured = self._capture_spawn(monkeypatch)
+
+        kb._default_spawn(
+            self._make_task("t_no_key", "coder", tmp_path),
+            str(tmp_path / "ws"),
+        )
+
+        assert "--toolsets" not in captured["cmd"]
+
+    def test_non_list_toolsets_value_omits_flag(self, tmp_path, monkeypatch):
+        """`toolsets:` is a string/dict, not a list -> no flag (don't
+        crash, don't forward malformed)."""
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+        self._setup_profile(
+            default_home, "coder", "toolsets: not-a-list\n"
+        )
+        captured = self._capture_spawn(monkeypatch)
+
+        kb._default_spawn(
+            self._make_task("t_bad_type", "coder", tmp_path),
+            str(tmp_path / "ws"),
+        )
+
+        assert "--toolsets" not in captured["cmd"]
+
+    def test_resolve_worker_toolsets_strips_blanks(self, tmp_path):
+        """Whitespace-only entries are dropped; remaining entries are
+        normalised to strings so the csv is well-formed."""
+        (tmp_path / "config.yaml").write_text(
+            "toolsets:\n"
+            "- repo-review-readonly\n"
+            "- '  '\n"
+            "- kanban-reviewer\n"
+        )
+        assert kb._resolve_worker_toolsets(str(tmp_path)) == [
+            "repo-review-readonly",
+            "kanban-reviewer",
+        ]
+
+    def test_resolve_worker_toolsets_handles_unreadable(self, tmp_path):
+        """Unreadable / malformed YAML -> None (graceful fallback)."""
+        # Non-existent home -> None.
+        assert kb._resolve_worker_toolsets(None) is None
+        assert kb._resolve_worker_toolsets(str(tmp_path / "does-not-exist")) is None
+        # Malformed YAML -> None.
+        bad = tmp_path / "bad"
+        bad.mkdir()
+        (bad / "config.yaml").write_text("toolsets: [\n  unclosed:\n")
+        assert kb._resolve_worker_toolsets(str(bad)) is None
+
+
+# ---------------------------------------------------------------------------
+# Reviewer toolset -> tool-schema invariant (cycle1)
+#
+# Forwarding `--toolsets repo-review-readonly,kanban-reviewer,repo-review-git`
+# must resolve to a tool schema that (a) includes the read-only review +
+# kanban lifecycle surface and (b) excludes every mutation surface listed
+# in the task body.
+# ---------------------------------------------------------------------------
+
+
+class TestReviewerToolsetSchemaInvariant:
+    """`_compute_tool_definitions` against the reviewer toolset list
+    must produce the expected include/exclude split."""
+
+    REVIEWER_TOOLSETS = [
+        "repo-review-readonly",
+        "kanban-reviewer",
+        "repo-review-git",
+    ]
+
+    MUST_INCLUDE = {
+        "read_file", "search_files", "git_read",
+        "kanban_show", "kanban_comment", "kanban_complete",
+        "kanban_block", "kanban_heartbeat",
+    }
+
+    # Mutation surfaces from t_618e7faa scope.
+    MUST_EXCLUDE = {
+        "terminal", "process", "write_file", "patch", "execute_code",
+        "skill_manage", "delegate_task", "send_message",
+        "image_generate", "text_to_speech", "vision_analyze",
+        "kanban_create", "kanban_link", "kanban_unblock",
+        "kanban_list", "kanban_reassign",
+    }
+
+    def test_reviewer_toolset_schema_includes_review_surface_only(
+        self, monkeypatch
+    ):
+        # Simulate a reviewer-profile worker spawn (HERMES_KANBAN_TASK
+        # + HERMES_PROFILE=reviewer trigger the kanban-reviewer auto-
+        # injection in `_compute_tool_definitions`).
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_reviewer_schema")
+        monkeypatch.setenv("HERMES_PROFILE", "reviewer")
+
+        from model_tools import _compute_tool_definitions
+        schema = _compute_tool_definitions(
+            enabled_toolsets=list(self.REVIEWER_TOOLSETS),
+            disabled_toolsets=None,
+            quiet_mode=True,
+        )
+        names = {td["function"]["name"] for td in schema}
+
+        missing = self.MUST_INCLUDE - names
+        assert not missing, f"reviewer schema missing required tools: {sorted(missing)}"
+
+        leaked = self.MUST_EXCLUDE & names
+        # browser_* / computer_use_* are tool-prefix families; filter
+        # by prefix as well.
+        leaked |= {n for n in names if n.startswith("browser_") or n.startswith("computer_use_")}
+        assert not leaked, f"reviewer schema leaked mutation tools: {sorted(leaked)}"
+
+
+# ---------------------------------------------------------------------------
 # latest_summary / latest_summaries — surface task_runs.summary handoffs
 # ---------------------------------------------------------------------------
 
