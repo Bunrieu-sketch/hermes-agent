@@ -5478,6 +5478,55 @@ def _kanban_worker_skill_available(hermes_home: Optional[str]) -> bool:
     return False
 
 
+def _resolve_worker_toolsets(hermes_home: Optional[str]) -> Optional[list]:
+    """Read the assignee profile's ``toolsets:`` from its config.yaml.
+
+    Returns a list of toolset names to forward to the spawned worker via
+    ``--toolsets``, or ``None`` when:
+
+    * ``hermes_home`` is unset (worker falls back to root config — no
+      narrowing intended);
+    * the profile config file is missing / unreadable;
+    * the file parses but does not declare a ``toolsets:`` key;
+    * the declared value is empty or not a list.
+
+    The list is forwarded verbatim — ``_compute_tool_definitions`` will
+    resolve composite toolsets, apply ``disabled_toolsets``, and inject
+    the appropriate ``kanban`` / ``kanban-reviewer`` worker toolset.
+
+    Why read the YAML directly instead of importing
+    ``hermes_cli.config.load_config()``? The dispatcher process has its
+    own profile-scoped ``HERMES_HOME`` (the gateway's). Calling
+    ``load_config()`` would return the dispatcher's config, not the
+    assignee's. Pointing it at ``hermes_home`` requires re-bootstrapping
+    the config module mid-call. A targeted YAML read is simpler and has
+    no side effects on the dispatcher.
+    """
+    if not hermes_home:
+        return None
+    from pathlib import Path as _Path
+
+    config_path = _Path(hermes_home) / "config.yaml"
+    if not config_path.is_file():
+        return None
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    raw = cfg.get("toolsets")
+    if not isinstance(raw, list) or not raw:
+        return None
+    # Normalise to strings (YAML may parse bare numeric keys as int) and
+    # drop empties so the resulting --toolsets csv is well-formed.
+    cleaned = [str(item).strip() for item in raw if str(item).strip()]
+    return cleaned or None
+
+
 def _worker_terminal_timeout_env(
     max_runtime_seconds: Optional[int],
     current_timeout: Optional[str],
@@ -5621,6 +5670,23 @@ def _default_spawn(
     # contract still ships via KANBAN_GUIDANCE.
     if _kanban_worker_skill_available(env.get("HERMES_HOME")):
         cmd.extend(["--skills", "kanban-worker"])
+    # Forward the assignee profile's configured `toolsets:` to the child
+    # as `--toolsets <csv>`. Without this, `hermes chat -q ...` invokes
+    # AIAgent(enabled_toolsets=None), which `_compute_tool_definitions`
+    # treats as "enable EVERY toolset" -- the profile's tool restrictions
+    # in config.yaml become advisory. Reviewer (read-only Kanban worker)
+    # is the canonical example: its config pins
+    # `toolsets: [repo-review-readonly, kanban-reviewer, repo-review-git]`
+    # but the dispatcher used to ignore that, leaving the worker with the
+    # full chat surface (write_file/patch/skill_manage/...). Forwarding
+    # the list both narrows the surface AND triggers the kanban worker
+    # injection in `_compute_tool_definitions` (only fires when
+    # enabled_toolsets is not None). Skipped if the profile config is
+    # missing or has no `toolsets:` key -- falling back to the previous
+    # "all tools, minus disabled_toolsets" behaviour.
+    worker_toolsets = _resolve_worker_toolsets(env.get("HERMES_HOME"))
+    if worker_toolsets:
+        cmd.extend(["--toolsets", ",".join(worker_toolsets)])
     # Per-task force-loaded skills. Each name goes in its own
     # `--skills X` pair rather than a single comma-joined arg: the CLI
     # accepts both forms (action='append' + comma-split), but
