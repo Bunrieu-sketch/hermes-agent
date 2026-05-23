@@ -87,6 +87,67 @@ def test_kanban_worker_env_overrides_profile_toolset_filter(monkeypatch, tmp_pat
     assert "kanban_list" not in names
 
 
+def test_reviewer_worker_gets_readonly_kanban_surface(monkeypatch, tmp_path):
+    """Reviewer workers receive only review lifecycle tools, not fan-out tools."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_review")
+    monkeypatch.setenv("HERMES_PROFILE", "reviewer")
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    import tools.kanban_tools  # ensure registered
+    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+    from tools.registry import invalidate_check_fn_cache
+
+    invalidate_check_fn_cache()
+    _clear_tool_defs_cache()
+    schema = get_tool_definitions(
+        enabled_toolsets=["repo-review-readonly"],
+        quiet_mode=True,
+    )
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert {
+        "kanban_show",
+        "kanban_complete",
+        "kanban_block",
+        "kanban_heartbeat",
+        "kanban_comment",
+    }.issubset(names)
+    assert {
+        "kanban_create",
+        "kanban_link",
+        "kanban_unblock",
+        "kanban_list",
+    }.isdisjoint(names)
+
+
+def test_reviewer_readonly_toolset_excludes_mutating_tools():
+    """The reviewer repo toolset must not expose mutation/execution surfaces."""
+    from toolsets import resolve_toolset
+
+    tools = set(resolve_toolset("repo-review-readonly")) | set(resolve_toolset("kanban-reviewer"))
+    assert {"read_file", "search_files", "skill_view", "skills_list", "session_search"}.issubset(tools)
+    assert {
+        "terminal",
+        "process",
+        "write_file",
+        "patch",
+        "execute_code",
+        "skill_manage",
+        "delegate_task",
+        "cronjob",
+        "send_message",
+        "browser_navigate",
+        "computer_use",
+        "image_generate",
+        "text_to_speech",
+        "kanban_create",
+        "kanban_link",
+        "kanban_unblock",
+        "kanban_list",
+    }.isdisjoint(tools)
+
+
 def test_worker_with_kanban_toolset_still_hides_board_routing(monkeypatch, tmp_path):
     """Task scope wins over profile config for board-routing tools.
 

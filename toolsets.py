@@ -258,6 +258,34 @@ TOOLSETS = {
         "includes": [],
     },
 
+    "kanban-reviewer": {
+        "description": (
+            "Read-only Kanban review surface for reviewer profiles. Allows "
+            "reviewers to inspect their assigned card, comment, heartbeat, "
+            "block, and complete review handoffs without creating/linking/"
+            "unblocking/listing board work."
+        ),
+        "tools": [
+            "kanban_show", "kanban_complete", "kanban_block",
+            "kanban_heartbeat", "kanban_comment",
+        ],
+        "includes": [],
+    },
+
+    "repo-review-readonly": {
+        "description": (
+            "Read-only repository review tools: inspect files, search, view "
+            "skills, recall sessions, and analyze screenshots/images. No "
+            "terminal/process/write/patch/code execution/delegation/messaging."
+        ),
+        "tools": [
+            "read_file", "search_files",
+            "skills_list", "skill_view",
+            "session_search", "vision_analyze",
+        ],
+        "includes": [],
+    },
+
     "discord": {
         "description": "Discord read and participate tools (fetch messages, search members, create threads)",
         "tools": ["discord"],

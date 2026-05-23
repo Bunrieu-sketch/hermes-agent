@@ -52,6 +52,12 @@ KANBAN_LIST_MAX_LIMIT = 200
 NOTIFY_MODES_FOR_TOOL: frozenset[str] = frozenset({"terminal", "progress", "verbose"})
 
 
+def _active_profile_is_reviewer() -> bool:
+    """Return true for the dedicated read-only Reviewer profile."""
+    profile = (os.environ.get("HERMES_PROFILE") or "").strip().lower()
+    return profile == "reviewer"
+
+
 def _profile_has_kanban_toolset() -> bool:
     # Uses load_config() which has mtime-based caching, so this adds
     # negligible overhead. The check_fn results are further TTL-cached
@@ -60,7 +66,7 @@ def _profile_has_kanban_toolset() -> bool:
         from hermes_cli.config import load_config
         cfg = load_config()
         toolsets = cfg.get("toolsets", [])
-        return "kanban" in toolsets
+        return bool({"kanban", "kanban-reviewer"} & set(toolsets))
     except Exception:
         return False
 
@@ -90,10 +96,20 @@ def _check_kanban_orchestrator_mode() -> bool:
     lifecycle tools (complete/block/heartbeat), not enumerate or unblock
     board state. Profiles that explicitly opt into the kanban toolset
     and are NOT scoped to a single task are the orchestrator surface.
+    Reviewer is always read-only and never receives orchestrator tools.
     """
+    if _active_profile_is_reviewer():
+        return False
     if os.environ.get("HERMES_KANBAN_TASK"):
         return False
     return _profile_has_kanban_toolset()
+
+
+def _check_kanban_fanout_mode() -> bool:
+    """Mutating fan-out tools are hidden from the read-only Reviewer profile."""
+    if _active_profile_is_reviewer():
+        return False
+    return _check_kanban_mode()
 
 
 # ---------------------------------------------------------------------------
@@ -219,11 +235,28 @@ def _require_orchestrator_tool(tool_name: str) -> Optional[str]:
     structured tool_error so the model gets a clear refusal instead of
     silently mutating board state from a worker context.
     """
+    if _active_profile_is_reviewer():
+        return tool_error(
+            f"{tool_name} is not available to the read-only Reviewer profile. "
+            "Reviewer may inspect, comment, block, heartbeat, and complete "
+            "review tasks only."
+        )
     if os.environ.get("HERMES_KANBAN_TASK"):
         return tool_error(
             f"{tool_name} is orchestrator-only; dispatcher-spawned workers "
             "must use kanban_complete, kanban_block, kanban_heartbeat, or "
             "kanban_comment for their assigned task."
+        )
+    return None
+
+
+def _require_reviewer_not_fanout(tool_name: str) -> Optional[str]:
+    """Reject fan-out mutations from the dedicated read-only Reviewer profile."""
+    if _active_profile_is_reviewer():
+        return tool_error(
+            f"{tool_name} is not available to the read-only Reviewer profile. "
+            "Return REQUEST CHANGES / APPROVE in the review task and let Dev Lead "
+            "route follow-up Coder work."
         )
     return None
 
@@ -648,6 +681,9 @@ def _handle_create(args: dict, **kw) -> str:
     ``parents`` can be a list of task ids; dependency-gated promotion
     works as usual.
     """
+    guard = _require_reviewer_not_fanout("kanban_create")
+    if guard:
+        return guard
     title = args.get("title")
     if not title or not str(title).strip():
         return tool_error("title is required")
@@ -748,55 +784,6 @@ def _handle_create(args: dict, **kw) -> str:
                     f"{sorted(NOTIFY_MODES_FOR_TOOL)!r}, got {mode!r}"
                 )
     notify_targets = merged_targets
-    if isinstance(parents, str):
-        parents = [parents]
-    if not isinstance(parents, (list, tuple)):
-        return tool_error(
-            f"parents must be a list of task ids, got {type(parents).__name__}"
-        )
-    board = args.get("board")
-    try:
-        kb, conn = _connect(board=board)
-        try:
-            new_tid = kb.create_task(
-                conn,
-                title=str(title).strip(),
-                body=body,
-                assignee=str(assignee),
-                parents=tuple(parents),
-                tenant=tenant,
-                priority=int(priority) if priority is not None else 0,
-                workspace_kind=str(workspace_kind),
-                workspace_path=workspace_path,
-                triage=triage,
-                idempotency_key=idempotency_key,
-                max_runtime_seconds=(
-                    int(max_runtime_seconds)
-                    if max_runtime_seconds is not None else None
-                ),
-                skills=skills,
-                initial_status=str(initial_status),
-                created_by=os.environ.get("HERMES_PROFILE") or "worker",
-                session_id=session_id,
-            )
-            for target in notify_targets:
-                kb.add_notify_sub(
-                    conn,
-                    task_id=new_tid,
-                    platform=str(target["platform"]),
-                    chat_id=str(target["chat_id"]),
-                    thread_id=target.get("thread_id") or None,
-                    user_id=target.get("user_id") or None,
-                    notifier_profile=(
-                        target.get("notifier_profile")
-                        or os.environ.get("HERMES_PROFILE")
-                        or "default"
-                    ),
-                    mode=(
-                        str(target["mode"]).lower()
-                        if target.get("mode") is not None
-                        else None
-                    ),
                 )
             new_task = kb.get_task(conn, new_tid)
             return _ok(
@@ -843,6 +830,9 @@ def _handle_unblock(args: dict, **kw) -> str:
 
 def _handle_link(args: dict, **kw) -> str:
     """Add a parent→child dependency edge after the fact."""
+    guard = _require_reviewer_not_fanout("kanban_link")
+    if guard:
+        return guard
     parent_id = args.get("parent_id")
     child_id = args.get("child_id")
     if not parent_id or not child_id:
@@ -1406,7 +1396,7 @@ registry.register(
     toolset="kanban",
     schema=KANBAN_CREATE_SCHEMA,
     handler=_handle_create,
-    check_fn=_check_kanban_mode,
+    check_fn=_check_kanban_fanout_mode,
     emoji="➕",
 )
 
@@ -1424,6 +1414,6 @@ registry.register(
     toolset="kanban",
     schema=KANBAN_LINK_SCHEMA,
     handler=_handle_link,
-    check_fn=_check_kanban_mode,
+    check_fn=_check_kanban_fanout_mode,
     emoji="🔗",
 )

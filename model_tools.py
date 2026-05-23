@@ -337,13 +337,15 @@ def _compute_tool_definitions(
 
     if enabled_toolsets is not None:
         effective_enabled_toolsets = list(enabled_toolsets)
-        if os.environ.get("HERMES_KANBAN_TASK") and "kanban" not in effective_enabled_toolsets:
-            # Dispatcher-spawned workers are scoped by HERMES_KANBAN_TASK and
-            # must always receive the lifecycle handoff tools. Assignee
-            # profiles may intentionally restrict their normal chat toolsets
-            # (for token/cost reasons), but that should not strip the kanban
-            # worker's completion/block/heartbeat surface.
-            effective_enabled_toolsets.append("kanban")
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            profile = (os.environ.get("HERMES_PROFILE") or "").strip().lower()
+            kanban_worker_toolset = "kanban-reviewer" if profile == "reviewer" else "kanban"
+            if kanban_worker_toolset not in effective_enabled_toolsets:
+                # Dispatcher-spawned workers are scoped by HERMES_KANBAN_TASK and
+                # must always receive the lifecycle handoff tools. Reviewer is
+                # deliberately narrower: it can inspect/comment/block/complete
+                # review cards but cannot create/link/list/unblock board work.
+                effective_enabled_toolsets.append(kanban_worker_toolset)
         for toolset_name in effective_enabled_toolsets:
             if validate_toolset(toolset_name):
                 resolved = resolve_toolset(toolset_name)
