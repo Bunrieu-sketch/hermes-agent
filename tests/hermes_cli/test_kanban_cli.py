@@ -90,6 +90,37 @@ def test_run_slash_create_and_list(kanban_home):
     assert "alice" in out
 
 
+
+def test_run_slash_create_notify_devroom_subscribes(kanban_home):
+    out = kc.run_slash("create 'devroom smoke' --assignee coder --notify-devroom")
+    assert "Subscribed telegram:-5212665590" in out
+
+    import re
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, tid)
+
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "-5212665590"
+    assert subs[0]["notifier_profile"] == "dev-lead"
+
+
+def test_run_slash_create_notify_preset_devroom_subscribes(kanban_home):
+    out = kc.run_slash("create 'devroom preset smoke' --assignee coder --notify-preset devroom")
+    assert "Subscribed telegram:-5212665590" in out
+
+    import re
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, tid)
+
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "-5212665590"
+    assert subs[0]["notifier_profile"] == "dev-lead"
+
+
 def test_run_slash_create_worktree_path_and_branch(kanban_home, tmp_path):
     target = tmp_path / ".worktrees" / "t6-wire"
     target_arg = target.as_posix()

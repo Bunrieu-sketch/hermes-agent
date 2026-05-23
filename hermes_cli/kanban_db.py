@@ -921,8 +921,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
 
 -- Subscription from a gateway source (platform + chat + thread) to a
 -- task. The gateway's kanban-notifier watcher tails task_events and
--- pushes ``completed`` / ``blocked`` / ``spawn_auto_blocked`` events to
--- the original requester so human-in-the-loop workflows close the loop.
+-- pushes lifecycle events (created/ready/running/blocked/done/failure)
+-- to the original requester so human-in-the-loop workflows close the loop.
 CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     task_id       TEXT NOT NULL,
     platform      TEXT NOT NULL,
@@ -6018,7 +6018,7 @@ def add_notify_sub(
     user_id: Optional[str] = None,
     notifier_profile: Optional[str] = None,
 ) -> None:
-    """Register a gateway source that wants terminal-state notifications
+    """Register a gateway source that wants lifecycle notifications
     for ``task_id``. Idempotent on (task, platform, chat, thread)."""
     now = int(time.time())
     with write_txn(conn):

@@ -347,6 +347,12 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                           help="Initial card status. Use 'blocked' for cards "
                                "that require immediate human ops (R3 gate) "
                                "to skip the brief running-to-blocked transition.")
+    p_create.add_argument("--notify-devroom", action="store_true",
+                          help="Subscribe the DevRoom Telegram chat "
+                               "(-5212665590) via notifier profile dev-lead")
+    p_create.add_argument("--notify-preset", choices=("devroom",), default=None,
+                          help="Named notification preset. Currently only "
+                               "'devroom' (same as --notify-devroom).")
     p_create.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # --- swarm ---
@@ -1306,11 +1312,23 @@ def _cmd_create(args: argparse.Namespace) -> int:
             max_retries=max_retries,
             initial_status=getattr(args, "initial_status", "running"),
         )
+        notify_devroom = bool(getattr(args, "notify_devroom", False)) or getattr(args, "notify_preset", None) == "devroom"
+        if notify_devroom:
+            kb.add_notify_sub(
+                conn,
+                task_id=task_id,
+                platform="telegram",
+                chat_id="-5212665590",
+                notifier_profile="dev-lead",
+            )
         task = kb.get_task(conn, task_id)
+    notify_devroom = bool(getattr(args, "notify_devroom", False)) or getattr(args, "notify_preset", None) == "devroom"
     if getattr(args, "json", False):
         print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        if notify_devroom:
+            print(f"Subscribed telegram:-5212665590 to {task_id} (devroom)")
 
         # Warn when the task would sit in `ready` because no dispatcher is
         # present. Only warn on ready+assigned tasks — triage/todo are

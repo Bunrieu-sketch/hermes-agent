@@ -675,6 +675,34 @@ def _handle_create(args: dict, **kw) -> str:
         return tool_error(
             f"skills must be a list of skill names, got {type(skills).__name__}"
         )
+    notify_targets = args.get("notify") or []
+    if notify_targets is None:
+        notify_targets = []
+    if not isinstance(notify_targets, list):
+        return tool_error(
+            f"notify must be a list of notification target objects, got {type(notify_targets).__name__}"
+        )
+    notify_targets = list(notify_targets)
+    notify_preset = args.get("notify_preset")
+    if notify_preset:
+        if notify_preset != "devroom":
+            return tool_error("notify_preset must be one of ['devroom']")
+        notify_targets.append({
+            "platform": "telegram",
+            "chat_id": "-5212665590",
+            "thread_id": None,
+            "user_id": None,
+            "notifier_profile": "dev-lead",
+        })
+    for idx, target in enumerate(notify_targets):
+        if not isinstance(target, dict):
+            return tool_error(
+                f"notify[{idx}] must be an object with platform and chat_id"
+            )
+        if not target.get("platform") or not target.get("chat_id"):
+            return tool_error(
+                f"notify[{idx}] requires both platform and chat_id"
+            )
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
@@ -706,10 +734,25 @@ def _handle_create(args: dict, **kw) -> str:
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
             )
+            for target in notify_targets:
+                kb.add_notify_sub(
+                    conn,
+                    task_id=new_tid,
+                    platform=str(target["platform"]),
+                    chat_id=str(target["chat_id"]),
+                    thread_id=target.get("thread_id") or None,
+                    user_id=target.get("user_id") or None,
+                    notifier_profile=(
+                        target.get("notifier_profile")
+                        or os.environ.get("HERMES_PROFILE")
+                        or "default"
+                    ),
+                )
             new_task = kb.get_task(conn, new_tid)
             return _ok(
                 task_id=new_tid,
                 status=new_task.status if new_task else None,
+                notify_subscriptions=len(notify_targets),
             )
         finally:
             conn.close()
@@ -1164,6 +1207,32 @@ KANBAN_CREATE_SCHEMA = {
                     "task, ['github-code-review'] for a reviewer task. "
                     "The names must match skills installed on the "
                     "assignee's profile."
+                ),
+            },
+            "notify": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "platform": {"type": "string"},
+                        "chat_id": {"type": "string"},
+                        "thread_id": {"type": "string"},
+                        "user_id": {"type": "string"},
+                        "notifier_profile": {"type": "string"},
+                    },
+                    "required": ["platform", "chat_id"],
+                },
+                "description": (
+                    "Optional notification subscriptions to add immediately "
+                    "after task creation."
+                ),
+            },
+            "notify_preset": {
+                "type": "string",
+                "enum": ["devroom"],
+                "description": (
+                    "Shortcut for Andrew's DevRoom Telegram target "
+                    "(-5212665590, notifier_profile=dev-lead)."
                 ),
             },
             "board": _board_schema_prop(),

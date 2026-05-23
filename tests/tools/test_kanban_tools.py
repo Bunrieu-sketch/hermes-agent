@@ -768,6 +768,99 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
+
+def test_kanban_create_notify_preset_devroom_adds_subscription(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "notify child",
+        "assignee": "coder",
+        "notify_preset": "devroom",
+    }))
+
+    assert res["ok"] is True
+    assert res["notify_subscriptions"] == 1
+
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "-5212665590"
+    assert subs[0]["notifier_profile"] == "dev-lead"
+
+
+def test_kanban_create_notify_explicit_adds_subscription(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "explicit notify",
+        "assignee": "coder",
+        "notify": [{
+            "platform": "telegram",
+            "chat_id": "chat-42",
+            "thread_id": "topic-7",
+            "user_id": "user-9",
+            "notifier_profile": "ops",
+        }],
+    }))
+
+    assert res["ok"] is True
+    assert res["notify_subscriptions"] == 1
+
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "chat-42"
+    assert subs[0]["thread_id"] == "topic-7"
+    assert subs[0]["user_id"] == "user-9"
+    assert subs[0]["notifier_profile"] == "ops"
+
+
+def test_kanban_create_notify_explicit_defaults_notifier_profile(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "default notify owner",
+        "assignee": "coder",
+        "notify": [{"platform": "telegram", "chat_id": "chat-1"}],
+    }))
+
+    assert res["ok"] is True
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+    assert subs[0]["notifier_profile"] == "test-worker"
+
+
+def test_kanban_create_rejects_invalid_notify_targets(worker_env):
+    from tools import kanban_tools as kt
+
+    non_list = json.loads(kt._handle_create({
+        "title": "bad",
+        "assignee": "coder",
+        "notify": {"platform": "telegram", "chat_id": "chat-1"},
+    }))
+    assert "notify must be a list" in non_list.get("error", "")
+
+    missing_chat = json.loads(kt._handle_create({
+        "title": "bad",
+        "assignee": "coder",
+        "notify": [{"platform": "telegram"}],
+    }))
+    assert "requires both platform and chat_id" in missing_chat.get("error", "")
+
+    bad_preset = json.loads(kt._handle_create({
+        "title": "bad",
+        "assignee": "coder",
+        "notify_preset": "unknown",
+    }))
+    assert "notify_preset" in bad_preset.get("error", "")
+
 def test_create_stamps_session_id_from_env(monkeypatch, worker_env):
     """When the agent loop runs under ACP, the server propagates the
     originating chat session id via HERMES_SESSION_ID. ``kanban_create``
