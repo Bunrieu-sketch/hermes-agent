@@ -784,6 +784,55 @@ def _handle_create(args: dict, **kw) -> str:
                     f"{sorted(NOTIFY_MODES_FOR_TOOL)!r}, got {mode!r}"
                 )
     notify_targets = merged_targets
+    if isinstance(parents, str):
+        parents = [parents]
+    if not isinstance(parents, (list, tuple)):
+        return tool_error(
+            f"parents must be a list of task ids, got {type(parents).__name__}"
+        )
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            new_tid = kb.create_task(
+                conn,
+                title=str(title).strip(),
+                body=body,
+                assignee=str(assignee),
+                parents=tuple(parents),
+                tenant=tenant,
+                priority=int(priority) if priority is not None else 0,
+                workspace_kind=str(workspace_kind),
+                workspace_path=workspace_path,
+                triage=triage,
+                idempotency_key=idempotency_key,
+                max_runtime_seconds=(
+                    int(max_runtime_seconds)
+                    if max_runtime_seconds is not None else None
+                ),
+                skills=skills,
+                initial_status=str(initial_status),
+                created_by=os.environ.get("HERMES_PROFILE") or "worker",
+                session_id=session_id,
+            )
+            for target in notify_targets:
+                kb.add_notify_sub(
+                    conn,
+                    task_id=new_tid,
+                    platform=str(target["platform"]),
+                    chat_id=str(target["chat_id"]),
+                    thread_id=target.get("thread_id") or None,
+                    user_id=target.get("user_id") or None,
+                    notifier_profile=(
+                        target.get("notifier_profile")
+                        or os.environ.get("HERMES_PROFILE")
+                        or "default"
+                    ),
+                    mode=(
+                        str(target["mode"]).lower()
+                        if target.get("mode") is not None
+                        else None
+                    ),
                 )
             new_task = kb.get_task(conn, new_tid)
             return _ok(
