@@ -45,6 +45,12 @@ logger = logging.getLogger(__name__)
 KANBAN_LIST_DEFAULT_LIMIT = 50
 KANBAN_LIST_MAX_LIMIT = 200
 
+# Mirrors ``hermes_cli.kanban_db.NOTIFY_MODES`` for input validation at
+# the tool boundary. Kept as a local frozenset so the tool can validate
+# user input synchronously without importing kanban_db at module load
+# (the DB module is heavier and imported lazily inside _connect).
+NOTIFY_MODES_FOR_TOOL: frozenset[str] = frozenset({"terminal", "progress", "verbose"})
+
 
 def _profile_has_kanban_toolset() -> bool:
     # Uses load_config() which has mtime-based caching, so this adds
@@ -684,17 +690,44 @@ def _handle_create(args: dict, **kw) -> str:
         )
     notify_targets = list(notify_targets)
     notify_preset = args.get("notify_preset")
+    preset_targets: list[dict] = []
     if notify_preset:
         if notify_preset != "devroom":
             return tool_error("notify_preset must be one of ['devroom']")
-        notify_targets.append({
+        # The devroom preset opts the DevRoom Telegram chat into the
+        # progress notify_mode so heartbeat/comment events get relayed
+        # (throttled). Callers can still override per-target by passing
+        # the same (platform, chat_id, thread_id) explicitly in
+        # ``notify`` with a different ``mode``.
+        preset_targets.append({
             "platform": "telegram",
             "chat_id": "-5212665590",
             "thread_id": None,
             "user_id": None,
             "notifier_profile": "dev-lead",
+            "mode": "progress",
         })
-    for idx, target in enumerate(notify_targets):
+    # Merge preset targets with explicit ones. If an explicit entry
+    # shares the (platform, chat_id, thread_id) key with a preset entry,
+    # the explicit one wins so callers can override the mode/owner
+    # without disabling the preset.
+    def _key(t: dict) -> tuple:
+        return (
+            (str(t.get("platform") or "")).lower(),
+            str(t.get("chat_id") or ""),
+            str(t.get("thread_id") or "") or "",
+        )
+    explicit_keys = {
+        _key(t) for t in notify_targets if isinstance(t, dict)
+    }
+    merged_targets = [
+        t for t in preset_targets if _key(t) not in explicit_keys
+    ] + notify_targets
+    # Validate (shape + mode) up-front so we never half-create a row
+    # before failing. ``add_notify_sub`` will also revalidate, but
+    # catching here lets the tool return ``tool_error`` with a tidy
+    # message before any DB write.
+    for idx, target in enumerate(merged_targets):
         if not isinstance(target, dict):
             return tool_error(
                 f"notify[{idx}] must be an object with platform and chat_id"
@@ -703,6 +736,18 @@ def _handle_create(args: dict, **kw) -> str:
             return tool_error(
                 f"notify[{idx}] requires both platform and chat_id"
             )
+        mode = target.get("mode")
+        if mode is not None:
+            try:
+                _ = str(mode).lower()
+            except Exception:
+                return tool_error(f"notify[{idx}].mode must be a string")
+            if str(mode).lower() not in NOTIFY_MODES_FOR_TOOL:
+                return tool_error(
+                    f"notify[{idx}].mode must be one of "
+                    f"{sorted(NOTIFY_MODES_FOR_TOOL)!r}, got {mode!r}"
+                )
+    notify_targets = merged_targets
     if isinstance(parents, str):
         parents = [parents]
     if not isinstance(parents, (list, tuple)):
@@ -746,6 +791,11 @@ def _handle_create(args: dict, **kw) -> str:
                         target.get("notifier_profile")
                         or os.environ.get("HERMES_PROFILE")
                         or "default"
+                    ),
+                    mode=(
+                        str(target["mode"]).lower()
+                        if target.get("mode") is not None
+                        else None
                     ),
                 )
             new_task = kb.get_task(conn, new_tid)
@@ -1219,6 +1269,19 @@ KANBAN_CREATE_SCHEMA = {
                         "thread_id": {"type": "string"},
                         "user_id": {"type": "string"},
                         "notifier_profile": {"type": "string"},
+                        "mode": {
+                            "type": "string",
+                            "enum": ["terminal", "progress", "verbose"],
+                            "description": (
+                                "Event surface for this subscription. "
+                                "'terminal' (default) delivers only "
+                                "completed/blocked/gave_up/crashed/timed_out. "
+                                "'progress' additionally relays heartbeat/comment "
+                                "events, throttled to one ping per ~5 min per "
+                                "(task, platform, chat, thread). 'verbose' is "
+                                "the same expanded kind set without throttling."
+                            ),
+                        },
                     },
                     "required": ["platform", "chat_id"],
                 },

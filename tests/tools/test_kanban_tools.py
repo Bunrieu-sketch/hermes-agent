@@ -837,6 +837,111 @@ def test_kanban_create_notify_explicit_defaults_notifier_profile(worker_env):
     assert subs[0]["notifier_profile"] == "test-worker"
 
 
+def test_kanban_create_notify_preset_devroom_defaults_to_progress_mode(worker_env):
+    """The devroom preset opts the DevRoom Telegram subscription into the
+    ``progress`` notify mode by default so heartbeat/comment events get
+    relayed (throttled) alongside terminal events."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "devroom default mode",
+        "assignee": "coder",
+        "notify_preset": "devroom",
+    }))
+
+    assert res["ok"] is True
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+    assert len(subs) == 1
+    assert subs[0]["notify_mode"] == "progress"
+
+
+def test_kanban_create_notify_preset_devroom_respects_explicit_mode_override(worker_env):
+    """An explicit ``mode`` on the matching notify target overrides the
+    preset default (e.g. ``mode='terminal'`` keeps the legacy
+    DevRoom-as-lifecycle behavior)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "devroom override mode",
+        "assignee": "coder",
+        "notify_preset": "devroom",
+        "notify": [{
+            "platform": "telegram",
+            "chat_id": "-5212665590",
+            "mode": "terminal",
+        }],
+    }))
+
+    assert res["ok"] is True
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+    # Only one subscription survives — the preset and the explicit target
+    # share the (platform, chat, thread) key so they coalesce.
+    assert len(subs) == 1
+    assert subs[0]["notify_mode"] == "terminal"
+
+
+def test_kanban_create_notify_explicit_mode_round_trips(worker_env):
+    """A bare ``notify`` target with ``mode='progress'`` lands as a
+    progress-mode subscription (no preset required)."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "explicit progress",
+        "assignee": "coder",
+        "notify": [{
+            "platform": "telegram",
+            "chat_id": "chat-42",
+            "mode": "progress",
+        }],
+    }))
+
+    assert res["ok"] is True
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+    assert subs[0]["notify_mode"] == "progress"
+
+
+def test_kanban_create_notify_default_mode_is_terminal(worker_env):
+    """Non-devroom notify targets default to ``terminal`` so existing
+    callers and non-DevRoom subscribers are unaffected."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    res = json.loads(kt._handle_create({
+        "title": "default mode is terminal",
+        "assignee": "coder",
+        "notify": [{"platform": "telegram", "chat_id": "chat-99"}],
+    }))
+
+    assert res["ok"] is True
+    with kb.connect() as conn:
+        subs = kb.list_notify_subs(conn, res["task_id"])
+    assert subs[0]["notify_mode"] == "terminal"
+
+
+def test_kanban_create_rejects_invalid_notify_mode(worker_env):
+    """Bogus ``mode`` values are caught at the tool boundary, not just
+    deep inside ``add_notify_sub``."""
+    from tools import kanban_tools as kt
+
+    res = json.loads(kt._handle_create({
+        "title": "bad mode",
+        "assignee": "coder",
+        "notify": [{
+            "platform": "telegram",
+            "chat_id": "chat-1",
+            "mode": "screaming",
+        }],
+    }))
+    assert res.get("ok", True) is False or "error" in res
+    assert "mode" in (res.get("error") or "").lower()
+
+
 def test_kanban_create_rejects_invalid_notify_targets(worker_env):
     from tools import kanban_tools as kt
 

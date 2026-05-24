@@ -4611,6 +4611,46 @@ class GatewayRunner:
             "crashed",
             "timed_out",
         )
+        # Per-subscription event-kind sets. ``notify_mode`` lives on
+        # the kanban_notify_subs row. ``terminal`` keeps the legacy
+        # lifecycle feed; ``progress`` and ``verbose`` additionally
+        # forward heartbeat + comment events. See
+        # hermes_cli.kanban_db.NOTIFY_MODES for the source of truth.
+        PROGRESS_KINDS = NOTICE_KINDS + _kb.NOTIFY_PROGRESS_KINDS
+
+        def _kinds_for_mode(mode: str) -> tuple[str, ...]:
+            m = (mode or "terminal").lower()
+            if m in {"progress", "verbose"}:
+                return PROGRESS_KINDS
+            return NOTICE_KINDS
+
+        # Throttle window for progress-mode heartbeat/comment events.
+        # Configurable via ``kanban.progress_throttle_seconds`` in
+        # config.yaml; defaults to 300 s (5 min). ``verbose`` mode
+        # bypasses the throttle. Terminal lifecycle events are never
+        # throttled regardless of mode.
+        try:
+            from hermes_cli.config import load_config as _load_config_for_throttle
+            _cfg = _load_config_for_throttle()
+            _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
+            progress_throttle_seconds = int(
+                _kanban_cfg.get("progress_throttle_seconds", 300) or 0
+            )
+            if progress_throttle_seconds < 0:
+                progress_throttle_seconds = 0
+        except Exception:
+            progress_throttle_seconds = 300
+
+        # In-memory last-send timestamp per (task_id, platform, chat_id,
+        # thread_id) — survives a single gateway lifetime, matching the
+        # ``_kanban_sub_fail_counts`` pattern above. Persisted state is
+        # intentionally not needed: a restart simply means the first
+        # heartbeat/comment after boot is delivered, which is the
+        # behavior we'd want anyway.
+        progress_last_sent: dict[tuple, float] = getattr(
+            self, "_kanban_progress_last_sent", {}
+        )
+        self._kanban_progress_last_sent = progress_last_sent
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -4712,13 +4752,14 @@ class GatewayRunner:
                                         sub.get("task_id"), platform or "<missing>",
                                     )
                                     continue
+                                sub_mode = (sub.get("notify_mode") or "terminal")
                                 old_cursor, cursor, events = _kb.claim_unseen_events_for_sub(
                                     conn,
                                     task_id=sub["task_id"],
                                     platform=sub["platform"],
                                     chat_id=sub["chat_id"],
                                     thread_id=sub.get("thread_id") or "",
-                                    kinds=NOTICE_KINDS,
+                                    kinds=_kinds_for_mode(sub_mode),
                                 )
                                 if not events:
                                     continue
@@ -4734,6 +4775,7 @@ class GatewayRunner:
                                     "events": events,
                                     "task": task,
                                     "board": slug,
+                                    "mode": sub_mode,
                                 })
                         finally:
                             conn.close()
@@ -4744,6 +4786,7 @@ class GatewayRunner:
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
+                    sub_mode = (d.get("mode") or sub.get("notify_mode") or "terminal")
                     platform_str = (sub["platform"] or "").lower()
                     try:
                         plat = _Platform(platform_str)
@@ -4828,6 +4871,30 @@ class GatewayRunner:
                                 f"⏱ {tag}Kanban {sub['task_id']} timed out "
                                 f"(max_runtime={limit}s); will retry"
                             )
+                        elif kind == "heartbeat":
+                            note = ""
+                            if ev.payload and ev.payload.get("note"):
+                                note = str(ev.payload["note"]).strip()
+                            if not note:
+                                # Empty heartbeat — skip the send but
+                                # let the cursor advance with the rest
+                                # of this delivery batch so we don't
+                                # re-claim it next tick.
+                                continue
+                            first_line = note.splitlines()[0][:200]
+                            msg = (
+                                f"🏃 {tag}Kanban {sub['task_id']}: {first_line}"
+                            )
+                        elif kind == "comment":
+                            body = ""
+                            if ev.payload and ev.payload.get("body"):
+                                body = str(ev.payload["body"]).strip()
+                            if not body:
+                                continue
+                            first_line = body.splitlines()[0][:200]
+                            msg = (
+                                f"💬 {tag}Kanban {sub['task_id']}: {first_line}"
+                            )
                         else:
                             continue
                         metadata: dict[str, Any] = {}
@@ -4837,6 +4904,29 @@ class GatewayRunner:
                             sub["task_id"], sub["platform"],
                             sub["chat_id"], sub.get("thread_id") or "",
                         )
+                        # Throttle progress-mode heartbeat/comment pings.
+                        # ``terminal`` and ``verbose`` modes skip this
+                        # gate entirely. Throttled events advance the
+                        # cursor with the rest of the batch (the cursor
+                        # update is the loop's ``else`` clause) so we
+                        # never re-deliver the same event after the
+                        # window; we are deliberately suppressing for
+                        # Telegram-friendliness, not re-queuing.
+                        if (
+                            kind in _kb.NOTIFY_PROGRESS_KINDS
+                            and sub_mode == "progress"
+                            and progress_throttle_seconds > 0
+                        ):
+                            now_ts = time.time()
+                            last_ts = progress_last_sent.get(sub_key, 0.0)
+                            if now_ts - last_ts < progress_throttle_seconds:
+                                logger.debug(
+                                    "kanban notifier: throttled %s event for %s "
+                                    "(%.0fs since last; window=%ds)",
+                                    kind, sub["task_id"],
+                                    now_ts - last_ts, progress_throttle_seconds,
+                                )
+                                continue
                         try:
                             await adapter.send(
                                 sub["chat_id"], msg, metadata=metadata,
@@ -4845,6 +4935,21 @@ class GatewayRunner:
                                 "kanban notifier: delivered %s event for %s to %s/%s on board %s",
                                 kind, sub["task_id"], platform_str, sub["chat_id"], board_slug,
                             )
+                            # Record the send timestamp for the throttle
+                            # window. Only ``progress`` mode uses the
+                            # window; ``verbose`` deliberately bypasses
+                            # it and ``terminal`` never reaches this
+                            # path for heartbeat/comment kinds. Stamping
+                            # the key for any progress-kind delivery
+                            # (including the very first one after a
+                            # cold start) is correct — the window is
+                            # measured forward from the most recent
+                            # actual send.
+                            if (
+                                kind in _kb.NOTIFY_PROGRESS_KINDS
+                                and sub_mode == "progress"
+                            ):
+                                progress_last_sent[sub_key] = time.time()
                             # After delivering the text notification, surface
                             # any artifact paths the worker referenced in
                             # ``kanban_complete(summary=..., artifacts=[...])``
@@ -4870,6 +4975,18 @@ class GatewayRunner:
                                     )
                             # Reset the failure counter on success.
                             sub_fail_counts.pop(sub_key, None)
+                            # Record the send time for progress-mode
+                            # heartbeat/comment events so the next one
+                            # inside the throttle window is suppressed.
+                            # Lifecycle events don't update this clock
+                            # — they should never be throttled and we
+                            # don't want them eating into the budget
+                            # for the next heartbeat.
+                            if (
+                                kind in _kb.NOTIFY_PROGRESS_KINDS
+                                and sub_mode == "progress"
+                            ):
+                                progress_last_sent[sub_key] = time.time()
                         except Exception as exc:
                             fails = sub_fail_counts.get(sub_key, 0) + 1
                             sub_fail_counts[sub_key] = fails

@@ -930,6 +930,16 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     thread_id     TEXT NOT NULL DEFAULT '',
     user_id       TEXT,
     notifier_profile TEXT,
+    -- notify_mode controls which event kinds the gateway notifier
+    -- forwards to this subscription. ``terminal`` (the default and
+    -- legacy behavior) delivers only completed/blocked/gave_up/
+    -- crashed/timed_out. ``progress`` additionally delivers
+    -- heartbeat/comment events, throttled to one ping per
+    -- ``kanban.progress_throttle_seconds`` window per
+    -- (task, platform, chat, thread) key. ``verbose`` is the same
+    -- expanded kind set as ``progress`` but with no throttle, for
+    -- debugging / dashboards that want raw event firehoses.
+    notify_mode   TEXT NOT NULL DEFAULT 'terminal',
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
@@ -1393,6 +1403,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         if "notifier_profile" not in notify_cols:
             _add_column_if_missing(
                 conn, "kanban_notify_subs", "notifier_profile", "notifier_profile TEXT"
+            )
+        if "notify_mode" not in notify_cols:
+            # Legacy subs predate per-subscription delivery modes; default
+            # to ``terminal`` so existing rows keep the prior
+            # completed/blocked/gave_up/crashed/timed_out behavior. New
+            # rows opt into ``progress``/``verbose`` explicitly via
+            # add_notify_sub(mode=...).
+            _add_column_if_missing(
+                conn,
+                "kanban_notify_subs",
+                "notify_mode",
+                "notify_mode TEXT NOT NULL DEFAULT 'terminal'",
             )
 
     # One-shot backfill: any task that is 'running' before runs existed
@@ -6008,6 +6030,20 @@ def task_age(task: Task) -> dict:
 # Notification subscriptions (used by the gateway kanban-notifier)
 # ---------------------------------------------------------------------------
 
+# Allowed values for ``kanban_notify_subs.notify_mode``. The notifier
+# (gateway/run.py::_kanban_notifier_watcher) reads this column to
+# decide which task_event kinds to forward and whether to throttle
+# them. ``terminal`` keeps the legacy lifecycle-only feed; ``progress``
+# adds heartbeat + comment events with a 5-min in-memory throttle per
+# (task, platform, chat, thread); ``verbose`` is the same kind set as
+# ``progress`` with no throttle, intended for dashboards / debug.
+NOTIFY_MODES: frozenset[str] = frozenset({"terminal", "progress", "verbose"})
+
+# Event kinds added to each notify_mode beyond the terminal lifecycle
+# set. Centralised here so the notifier and any tooling (CLI list,
+# dashboard) agree on the surface without duplicating the literal.
+NOTIFY_PROGRESS_KINDS: tuple[str, ...] = ("heartbeat", "comment")
+
 def add_notify_sub(
     conn: sqlite3.Connection,
     *,
@@ -6017,18 +6053,39 @@ def add_notify_sub(
     thread_id: Optional[str] = None,
     user_id: Optional[str] = None,
     notifier_profile: Optional[str] = None,
+    mode: Optional[str] = None,
 ) -> None:
-    """Register a gateway source that wants lifecycle notifications
-    for ``task_id``. Idempotent on (task, platform, chat, thread)."""
+    """Register a gateway source that wants notifications for ``task_id``.
+
+    Idempotent on (task, platform, chat, thread).
+
+    ``mode`` controls the event surface for this subscription. Allowed
+    values: ``terminal`` (default; the legacy
+    completed/blocked/gave_up/crashed/timed_out set), ``progress``
+    (terminal + heartbeat/comment, throttled to one ping per
+    ``kanban.progress_throttle_seconds`` window), and ``verbose``
+    (same kinds as ``progress`` but un-throttled — for dashboards /
+    debugging). Invalid values raise ``ValueError`` so callers fail fast
+    rather than silently downgrading to ``terminal``.
+    """
     now = int(time.time())
+    resolved_mode = (mode or "terminal").lower()
+    if resolved_mode not in NOTIFY_MODES:
+        raise ValueError(
+            f"add_notify_sub: mode must be one of {sorted(NOTIFY_MODES)!r}, "
+            f"got {mode!r}"
+        )
     with write_txn(conn):
         conn.execute(
             """
             INSERT OR IGNORE INTO kanban_notify_subs
-                (task_id, platform, chat_id, thread_id, user_id, notifier_profile, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (task_id, platform, chat_id, thread_id, user_id, notifier_profile, notify_mode, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (task_id, platform, chat_id, thread_id or "", user_id, notifier_profile, now),
+            (
+                task_id, platform, chat_id, thread_id or "", user_id,
+                notifier_profile, resolved_mode, now,
+            ),
         )
         if notifier_profile:
             # Self-heal legacy rows that predate notifier ownership by
@@ -6041,6 +6098,25 @@ def add_notify_sub(
                    AND (notifier_profile IS NULL OR notifier_profile = '')
                 """,
                 (notifier_profile, task_id, platform, chat_id, thread_id or ""),
+            )
+        if mode is not None:
+            # If the caller explicitly asked for a mode, promote an
+            # existing row that's still on the default. We do NOT
+            # downgrade ``progress``/``verbose`` to ``terminal`` here —
+            # that would let a re-subscribe with omitted mode silently
+            # quiet a feed someone deliberately upgraded earlier. Use
+            # the dedicated update path (or remove + re-add) if a
+            # downgrade is required.
+            conn.execute(
+                """
+                UPDATE kanban_notify_subs
+                   SET notify_mode = ?
+                 WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
+                   AND notify_mode = 'terminal'
+                """,
+                (
+                    resolved_mode, task_id, platform, chat_id, thread_id or "",
+                ),
             )
 
 

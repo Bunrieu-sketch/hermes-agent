@@ -644,6 +644,17 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         "--notifier-profile", default=None,
         help="Profile gateway that owns/delivers this subscription (default: active profile)",
     )
+    p_nsub.add_argument(
+        "--mode", default="terminal",
+        choices=["terminal", "progress", "verbose"],
+        help=(
+            "Event surface for this subscription. 'terminal' (default) "
+            "delivers only completed/blocked/gave_up/crashed/timed_out. "
+            "'progress' additionally relays heartbeat/comment events "
+            "(throttled to one ping per ~5 min per task,platform,chat,thread). "
+            "'verbose' is the same expanded set without throttling."
+        ),
+    )
 
     p_nlist = sub.add_parser(
         "notify-list",
@@ -1320,6 +1331,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 platform="telegram",
                 chat_id="-5212665590",
                 notifier_profile="dev-lead",
+                # DevRoom defaults to progress so heartbeat/comment events
+                # surface alongside terminal pings (throttled in the
+                # gateway notifier). Mirrors the kanban_create tool path.
+                mode="progress",
             )
         task = kb.get_task(conn, task_id)
     notify_devroom = bool(getattr(args, "notify_devroom", False)) or getattr(args, "notify_preset", None) == "devroom"
@@ -2291,10 +2306,12 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
             platform=args.platform, chat_id=args.chat_id,
             thread_id=args.thread_id, user_id=args.user_id,
             notifier_profile=args.notifier_profile or _profile_author(),
+            mode=getattr(args, "mode", None),
         )
     print(f"Subscribed {args.platform}:{args.chat_id}"
           + (f":{args.thread_id}" if args.thread_id else "")
-          + f" to {args.task_id}")
+          + f" to {args.task_id}"
+          + (f" [mode={args.mode}]" if getattr(args, "mode", "terminal") != "terminal" else ""))
     return 0
 
 
